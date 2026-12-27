@@ -262,6 +262,12 @@ class PlaylistController(MediaControllerBase[Playlist]):
             required_scope=Scope.LIBRARY_WRITE,
         )
         self.mass.register_api_command(
+            "music/playlists/track_playlists",
+            self.track_playlists,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
             "music/playlists/set_folder",
             self.set_folder,
             required_scope=Scope.LIBRARY_WRITE,
