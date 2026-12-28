@@ -1115,6 +1115,7 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 [media_type] TEXT NOT NULL,
                 [item_id] INTEGER NOT NULL,
                 [favorite] BOOLEAN,
+                [rating] REAL,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, media_type, item_id));"""
         )
@@ -1479,6 +1480,12 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
     if prev_version <= 76:
         # the length of each play, so listening time covers tracks outside the library too
         await _add_play_history_duration(database, logger)
+
+    if prev_version <= 78:
+        # per-user star ratings live beside the like/dislike on the favorites row
+        existing = await _table_columns(database, DB_TABLE_FAVORITES)
+        if existing and "rating" not in existing:
+            await database.execute(f"ALTER TABLE {DB_TABLE_FAVORITES} ADD COLUMN [rating] REAL")
 
     if prev_version <= 77:
         # playlists gain a folder name (nullable free text; None means unfiled)
