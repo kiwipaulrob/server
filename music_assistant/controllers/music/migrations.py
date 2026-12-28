@@ -1115,6 +1115,7 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 [media_type] TEXT NOT NULL,
                 [item_id] INTEGER NOT NULL,
                 [favorite] BOOLEAN,
+                [rating] REAL,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, media_type, item_id));"""
         )
@@ -1483,6 +1484,12 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
     if prev_version <= 77:
         # placeholders the Audible provider stored for books without a long description
         await _clear_empty_audible_descriptions(database, logger)
+
+    if prev_version <= 79:
+        # per-user star ratings live beside the like/dislike on the favorites row
+        existing = await _table_columns(database, DB_TABLE_FAVORITES)
+        if existing and "rating" not in existing:
+            await database.execute(f"ALTER TABLE {DB_TABLE_FAVORITES} ADD COLUMN [rating] REAL")
 
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
