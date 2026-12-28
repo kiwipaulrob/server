@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
-from music_assistant.mass import MusicAssistant
 from music_assistant_models.media_items import Artist, ProviderMapping
 
 from music_assistant.constants import (
@@ -12,6 +10,7 @@ from music_assistant.constants import (
     DB_TABLE_ARTISTS,
     DB_TABLE_PLAYLISTS,
 )
+from music_assistant.mass import MusicAssistant
 from tests.controllers.music.helpers import create_album
 
 if False:  # TYPE_CHECKING without importing at runtime in minimal contexts
