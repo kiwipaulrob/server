@@ -1494,6 +1494,14 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         if existing and "folder" not in existing:
             await database.execute(f"ALTER TABLE {DB_TABLE_PLAYLISTS} ADD COLUMN [folder] TEXT")
 
+    if prev_version <= 80:
+        # tracks gain a skip counter (times started then abandoned before halfway)
+        existing = await _table_columns(database, DB_TABLE_TRACKS)
+        if existing and "skip_count" not in existing:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_TRACKS} ADD COLUMN [skip_count] INTEGER DEFAULT 0"
+            )
+
     if prev_version <= 79:
         # track membership of playlists, so a track's playlists are answered from the
         # library instead of fetching every provider playlist live (see track_playlists)
