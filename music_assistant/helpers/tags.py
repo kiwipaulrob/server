@@ -693,17 +693,7 @@ class AudioTags:
             return tag.strip()
         return None
 
-    @property
-    def bpm(self) -> float | None:
-        """Return the tempo tag in beats per minute, or None when absent or not a positive number."""
-        tag = self.tags.get("bpm")
-        if isinstance(tag, list | tuple):
-            tag = next((x for x in tag if x not in (None, "")), None)
-        try:
-            value = float(str(tag).strip()) if tag is not None else 0.0
-        except TypeError, ValueError:
-            return None
-        return value if value > 0 else None
+
 
     @property
     def artist_sort_names(self) -> tuple[str, ...]:
@@ -1279,8 +1269,7 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
         if (atom := _MP4_FREEFORM_PREFIX + name) in tags:
             result[key] = _decode_mp4_freeform_list(tags[atom])
 
-    if "tmpo" in tags:
-        result["bpm"] = tags["tmpo"][0]
+
 
     _parse_mp4_number_pair(tags, "trkn", "track", "tracktotal", result)
     _parse_mp4_number_pair(tags, "disk", "disc", "disctotal", result)
@@ -1468,8 +1457,7 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0915
         result["albumsort"] = albumsort[0]
     if work := _id3_get_tag_text(tags, "TIT1"):
         result["work"] = work[0]
-    if bpm := _id3_get_tag_text(tags, "TBPM"):
-        result["bpm"] = bpm[0]
+
 
     # Synchronized lyrics
     for frame in tags.getall("SYLT"):  # type: ignore[no-untyped-call]
@@ -1621,8 +1609,7 @@ def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:  # noqa: PLR0915
 
     if work := _vorbis_get_single(tags, "WORK"):
         result["work"] = work
-    if bpm := _vorbis_get_single(tags, "BPM"):
-        result["bpm"] = bpm
+
 
     # Compilation flag
     if compilation := _vorbis_get_single(tags, "COMPILATION"):
