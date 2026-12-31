@@ -4,6 +4,12 @@ Comprehensive notes for the Music Assistant feature branches kept in this fork.
 Each branch is rebased on current upstream and tested; nothing has been pushed upstream.
 The same write-ups were used for the (now closed) draft PRs listed beside each entry.
 
+**Status (2027-01-01):** branches rebased onto upstream (server dev 910ac707d); the lint/CI findings
+seen on the closed draft PRs were fixed on the branches (ruff format/imports, mypy test
+typing, `check_method_order`, regenerated `en.json`, the duplicated artist-bio template).
+Server branches that use new model fields stay red on upstream CI until the companion
+models PR merges first (CI installs the released models package, not the branch).
+
 ---
 
 ## 1. Report when the calling user liked an item
