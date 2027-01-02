@@ -37,6 +37,7 @@ from music_assistant.constants import (
     DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_PLAYLIST_FOLDERS,
     DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
@@ -378,6 +379,7 @@ class MusicDatabaseSetupMixin:
                 [media_type] TEXT NOT NULL,
                 [item_id] INTEGER NOT NULL,
                 [favorite] BOOLEAN,
+                [rating] REAL,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, media_type, item_id));"""
         )
@@ -446,6 +448,7 @@ class MusicDatabaseSetupMixin:
             [duration] INTEGER,
             [metadata] json NOT NULL,
             [play_count] INTEGER DEFAULT 0,
+            [skip_count] INTEGER DEFAULT 0,
             [last_played] INTEGER DEFAULT 0,
             [timestamp_added] INTEGER DEFAULT (cast(strftime('%s','now') as int)),
             [timestamp_modified] INTEGER NOT NULL DEFAULT 0,
@@ -472,8 +475,24 @@ class MusicDatabaseSetupMixin:
             [search_sort_name] TEXT NOT NULL,
             [supported_mediatypes] json NOT NULL DEFAULT '[\"track\"]',
             [is_dynamic] BOOLEAN NOT NULL DEFAULT 0,
-            [access] json
+            [access] json,
+            [folder] TEXT,
+            [folder_id] INTEGER
             );"""
+        )
+        await self.database.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}(
+            [item_id] INTEGER PRIMARY KEY AUTOINCREMENT,
+            [name] TEXT NOT NULL,
+            [parent_id] INTEGER,
+            [timestamp_added] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            UNIQUE (parent_id, name)
+            );"""
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
         )
         await self.database.execute(
             f"""
@@ -737,6 +756,27 @@ class MusicDatabaseSetupMixin:
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_library_item_idx "
             f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(library_item_id);"
+        )
+        # indexes on the playlist folders; created here, after any migration ran, so an
+        # existing library that gains the folder_id column in a migration still starts
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
+        )
+
+        # indexes on the playlist folders; created here, after any migration ran, so an
+        # existing library that gains the folder_id column in a migration still starts
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
         )
 
         # indexes on provider_mappings table
