@@ -25,6 +25,7 @@ from music_assistant.helpers.throttle_retry import (
     ThrottlerManager,
     _give_up,
     current_priority,
+    fail_fast_on_rate_limit,
     is_rate_limit_error,
     parse_retry_after,
     rate_limit_translation,
@@ -740,6 +741,47 @@ class TestWithoutRateLimitWaits:
         assert provider.call_count == 2
         # the cooldown, then initial_backoff 4 with up to 10% jitter
         assert 9.0 <= fake_clock.now <= 9.4
+
+
+class TestFailFastOnRateLimit:
+    """Within fail_fast_on_rate_limit every rate limit fails fast, also at low priority."""
+
+    @pytest.mark.parametrize("priority", [RequestPriority.LOW, RequestPriority.NORMAL])
+    async def test_rate_limited_call_gives_up_and_holds_back_the_others(
+        self, provider: FakeProvider, fake_clock: FakeClock, priority: RequestPriority
+    ) -> None:
+        """A 429 fails the call without a retry and closes the gate for the other callers."""
+        provider.set_side_effects([RateLimited("rate limited", backoff_time=20), "ok"])
+        with (
+            request_priority(priority),
+            fail_fast_on_rate_limit(),
+            pytest.raises(RetriesExhausted) as exc_info,
+        ):
+            await provider.api_call("ok")
+        assert provider.call_count == 1
+        assert fake_clock.sleeps == []
+        assert is_rate_limit_error(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, RateLimited)
+        assert provider.throttler.cooldown_remaining == pytest.approx(20)
+
+        # the next call fails on the cooldown without reaching the api
+        with request_priority(priority), fail_fast_on_rate_limit(), pytest.raises(RetriesExhausted):
+            await provider.api_call("ok")
+        assert provider.call_count == 1
+        assert fake_clock.now == 0
+
+        # outside the block a call waits the cooldown out again
+        assert await provider.api_call("ok") == "ok"
+        assert fake_clock.now == pytest.approx(20)
+
+    async def test_temporary_errors_are_still_retried(
+        self, provider: FakeProvider, fake_clock: FakeClock
+    ) -> None:
+        """An error that is not a rate limit is retried as usual."""
+        provider.set_side_effects([ResourceTemporarilyUnavailable("expired", backoff_time=1), "ok"])
+        with fail_fast_on_rate_limit():
+            assert await provider.api_call("ok") == "ok"
+        assert provider.call_count == 2
 
 
 class TestSetRateLimit:

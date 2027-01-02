@@ -47,7 +47,12 @@ from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import Album, Artist, BrowseFolder, ProviderMapping, Track
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    ThrottlerManager,
+    is_rate_limit_error,
+    request_priority,
+)
 from music_assistant.providers.bandcamp import BandcampProvider, setup, split_id
 from music_assistant.providers.bandcamp._ids import make_artist_id
 from music_assistant.providers.bandcamp.constants import (
@@ -4427,3 +4432,24 @@ async def test_library_sync_stops_on_a_broken_page_token(
             _ = [item async for item in getattr(provider, library_method)()]
 
         mock_item.assert_not_awaited()
+
+
+@pytest.mark.parametrize("priority", [RequestPriority.NORMAL, RequestPriority.LOW])
+async def test_search_rate_limit_fails_fast_and_arms_cooldown(
+    provider: BandcampProvider, priority: RequestPriority
+) -> None:
+    """A rate limited search gives up at once and holds the next search back."""
+    with (
+        patch.object(provider._client, "search", new_callable=AsyncMock) as mock_search,
+        request_priority(priority),
+    ):
+        mock_search.side_effect = BandcampRateLimitError("Rate limited", retry_after=3)
+        with pytest.raises(RetriesExhausted) as exc_info:
+            await provider.search("test query", [MediaType.TRACK])
+        assert is_rate_limit_error(exc_info.value)
+        mock_search.assert_awaited_once()
+        assert provider.throttler.cooldown_remaining == pytest.approx(3, abs=0.1)
+        # the next search fails on the cooldown without reaching Bandcamp
+        with pytest.raises(RetriesExhausted):
+            await provider.search("another query", [MediaType.TRACK])
+        mock_search.assert_awaited_once()
