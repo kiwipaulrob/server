@@ -390,6 +390,70 @@ async def test_global_search_returns_partial_results_when_provider_fails(
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
+async def test_global_search_skips_provider_in_rate_limit_cooldown() -> None:
+    """A provider in a rate limit cooldown is left out of the search fan-out."""
+    prov_ok = _make_search_provider("prov_ok")
+    prov_ok.search.return_value = SearchResults(
+        tracks=[_make_track("track1", "prov_ok", "My Song")]
+    )
+    prov_limited = _make_search_provider("prov_limited")
+    prov_limited.throttler = Mock(cooldown_remaining=45.0)
+    controller = _make_controller([prov_ok, prov_limited])
+
+    result = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
+
+    assert [track.item_id for track in result.tracks] == ["track1"]
+    prov_limited.search.assert_not_awaited()
+    # the skipped provider leaves the result incomplete, so it is not cached
+    assert not _cache_writes(controller, "music")
+
+
+async def test_global_search_skips_provider_reporting_its_own_cooldown() -> None:
+    """A provider that reports its cooldown itself (Spotify) is skipped in the fan-out."""
+    prov_limited = _make_search_provider("prov_limited")
+    prov_limited.search_cooldown_remaining = Mock(return_value=120.0)
+    controller = _make_controller([prov_limited])
+
+    result = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
+
+    assert not result.tracks
+    prov_limited.search.assert_not_awaited()
+
+
+async def test_global_search_searches_provider_after_cooldown() -> None:
+    """A provider whose cooldown is clear takes part in the fan-out again."""
+    prov_ok = _make_search_provider("prov_ok")
+    prov_ok.throttler = Mock(cooldown_remaining=0.0)
+    prov_ok.search.return_value = SearchResults(
+        tracks=[_make_track("track1", "prov_ok", "My Song")]
+    )
+    controller = _make_controller([prov_ok])
+
+    result = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
+
+    assert [track.item_id for track in result.tracks] == ["track1"]
+    prov_ok.search.assert_awaited_once()
+
+
+async def test_search_provider_serves_cache_during_rate_limit_cooldown() -> None:
+    """Cached provider results are served while the provider is in a cooldown."""
+    prov_limited = _make_search_provider("prov_limited")
+    prov_limited.throttler = Mock(cooldown_remaining=45.0)
+    controller = _make_controller([prov_limited])
+    cached = SearchResults(tracks=[_make_track("track1", "prov_limited", "My Song")])
+    cache_get = cast("AsyncMock", controller.mass.cache.get)
+    cache_get.side_effect = lambda **kwargs: (
+        cached if kwargs.get("provider") == "prov_limited" else None
+    )
+
+    result = await controller._search_provider(
+        "My Song", "prov_limited", [MediaType.TRACK], skip_rate_limited=True
+    )
+
+    assert result == cached
+    prov_limited.search.assert_not_awaited()
+
+
 async def test_global_search_soft_timeout_returns_partial_and_caches_late(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

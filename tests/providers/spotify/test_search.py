@@ -8,6 +8,7 @@ import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import RetriesExhausted
 
+from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.providers.spotify import provider as provider_module
 from music_assistant.providers.spotify.constants import GLOBAL_SEARCH_LIMIT
 from music_assistant.providers.spotify.provider import SpotifyProvider
@@ -314,3 +315,29 @@ async def test_search_cache_uses_global_session_checksum(
     cache_get.assert_awaited_once()
     assert cache_get.await_args is not None
     assert cache_get.await_args.kwargs["checksum"] == "global_session_v1"
+
+
+def _make_session(cooldown: float) -> MagicMock:
+    """Return a mocked session whose throttler has the given cooldown left."""
+    session = MagicMock()
+    session.throttler.cooldown_remaining = cooldown
+    return session
+
+
+def test_search_cooldown_remaining_without_dev_session(provider: SpotifyProvider) -> None:
+    """Without a developer session the shared session's cooldown counts."""
+    provider._global_session = _make_session(45.0)
+
+    assert provider.search_cooldown_remaining() == 45.0
+
+
+def test_search_cooldown_remaining_with_dev_session(provider: SpotifyProvider) -> None:
+    """A user search falls back to the global session while the developer one is limited."""
+    provider.dev_session_active = True
+    provider._dev_session = _make_session(100.0)
+    provider._global_session = _make_session(10.0)
+    # a user search falls back to the global session while the developer session is limited
+    assert provider.search_cooldown_remaining() == 10.0
+    # background work stays on the developer session and reports its cooldown
+    with request_priority(RequestPriority.LOW):
+        assert provider.search_cooldown_remaining() == 100.0
