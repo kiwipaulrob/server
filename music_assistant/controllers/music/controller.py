@@ -909,6 +909,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         limit=limit,
                         skip_item_ids=all_prov_item_ids,
                         soft_timeout=SEARCH_PROVIDER_SOFT_TIMEOUT,
+                        skip_rate_limited=True,
                     )
                 )
             # include results from all (unique) music providers
@@ -3846,6 +3847,27 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return SearchResults(radio=[cast("Radio", item)])
         return SearchResults()
 
+    def _search_cooldown_remaining(self, prov: Provider) -> float:
+        """
+        Return the seconds until the provider may answer a search again, 0 when it may now.
+
+        A provider keeps its rate limit cooldown on its throttler; a provider that serves
+        requests through several sessions (Spotify) answers it itself with a
+        ``search_cooldown_remaining`` method.
+        """
+        cooldown = getattr(prov, "search_cooldown_remaining", None)
+        if cooldown is not None:
+            try:
+                remaining = cooldown() if callable(cooldown) else cooldown
+                return max(0.0, float(remaining or 0.0))
+            except TypeError, ValueError:
+                return 0.0
+        throttler = getattr(prov, "throttler", None)
+        try:
+            return max(0.0, float(getattr(throttler, "cooldown_remaining", 0.0) or 0.0))
+        except TypeError, ValueError:
+            return 0.0
+
     async def _search_provider(
         self,
         search_query: str,
@@ -3856,6 +3878,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         strict_provider_instance: bool = False,
         soft_timeout: float | None = None,
         raise_rate_limited: bool = False,
+        skip_rate_limited: bool = False,
     ) -> SearchResults | None:
         """
         Perform search on given provider, returns None if the search failed or timed out.
@@ -3874,6 +3897,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                                    when the provider asked us to wait. For a caller that
                                    searches provider after provider and pauses a rate
                                    limited one.
+        :param skip_rate_limited: Return None without searching while the provider is in
+                                  a rate limit cooldown; a search fan-out leaves a limited
+                                  provider out instead of calling it for every search.
         """
         prov = visible_provider(
             self.mass, provider_instance_id_or_domain, get_current_user(), strict_provider_instance
@@ -3907,6 +3933,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return self._visible_search_results(
                 filter_search_results(cast("SearchResults", cache), prov.domain, skip_item_ids)
             )
+        if skip_rate_limited and (remaining := self._search_cooldown_remaining(prov)) > 0:
+            self.logger.debug(
+                "Skipping search on provider %s: rate limited for another %.0f seconds",
+                prov.name,
+                remaining,
+            )
+            return None
         # run the provider search as a separate task (deduplicated by task_id so
         # identical concurrent searches share a single provider call); with a soft
         # timeout a slow provider contributes no results now, while its search

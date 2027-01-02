@@ -733,6 +733,22 @@ class SpotifyProvider(MusicProvider):
         )
         return searchresult
 
+    def search_cooldown_remaining(self) -> float:
+        """
+        Return the seconds until a search can reach Spotify again, 0 when it can now.
+
+        The music controller asks this to leave the provider out of a search fan-out
+        while Spotify limits it, instead of calling it for every search meanwhile.
+        """
+        if not self.dev_session_active:
+            return self._global_session.throttler.cooldown_remaining
+        dev_cooldown = self._dev_session.throttler.cooldown_remaining
+        # background work stays on the developer session; a user search falls back to
+        # the global session while the developer session is limited
+        if current_priority() is RequestPriority.LOW:
+            return dev_cooldown
+        return min(dev_cooldown, self._global_session.throttler.cooldown_remaining)
+
     @use_cache()
     async def get_artist(self, prov_artist_id: str) -> Artist:
         """Get full artist details by id."""
