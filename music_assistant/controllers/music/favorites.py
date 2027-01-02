@@ -3,7 +3,9 @@ Per-user favorites store for the Music controller.
 
 Every user has their own like, dislike or nothing on a library item, stored as one row per
 user in the favorites table. A row with favorite 1 is a like, 0 a dislike and NULL a state
-that was explicitly cleared; no row at all means the user never expressed anything. The
+that was explicitly cleared; no row at all means the user never expressed anything. The same
+row carries the user's own star rating (0.5-5.0 in half-star steps, NULL when they have
+none, in which case the rating the source holds for the item applies). The
 NULL row is what keeps a provider sync, which only ever fills in what it has not seen
 before, from re-liking something the user removed or from overriding a dislike. Only a state
 that changed at its source, such as the rating in a file or a like on a track new in the library
@@ -33,6 +35,7 @@ from music_assistant.helpers.provider_access import (
     music_sources_access,
     source_access,
 )
+from music_assistant.helpers.rating import normalize_rating
 from music_assistant.helpers.util import parse_optional_bool
 
 if TYPE_CHECKING:
@@ -79,6 +82,15 @@ class FavoritesStore:
         :param user_ids: The users whose state is stored.
         """
         timestamp = int(time.time())
+        # the upsert overwrites every given column, so carry the stored rating
+        # along: liking or disliking must never clear a user's stars
+        existing = await self.mass.music.database.get_rows_from_query(
+            f"SELECT user_id, rating FROM {DB_TABLE_FAVORITES} "
+            "WHERE media_type = :media_type AND item_id = :item_id AND user_id IN :user_ids",
+            {"media_type": media_type.value, "item_id": item_id, "user_ids": user_ids},
+            limit=0,
+        )
+        ratings = {row["user_id"]: row["rating"] for row in existing}
         await self.mass.music.database.upsert_many(
             DB_TABLE_FAVORITES,
             [
@@ -87,7 +99,38 @@ class FavoritesStore:
                     "media_type": media_type.value,
                     "item_id": item_id,
                     "favorite": favorite,
+                    "rating": ratings.get(user_id),
                     "timestamp": timestamp,
+                }
+                for user_id in user_ids
+            ],
+        )
+
+    async def set_rating(
+        self,
+        media_type: MediaType,
+        item_id: int,
+        rating: float | None,
+        user_ids: list[str],
+    ) -> None:
+        """
+        Store the star rating of the given users on a library item.
+
+        :param media_type: Media type of the library item.
+        :param item_id: Library (database) id of the item.
+        :param rating: The rating in stars; rounded to half-star steps here,
+            or None to clear the user's own rating.
+        :param user_ids: The users whose rating is stored.
+        """
+        rating = normalize_rating(rating)
+        await self.mass.music.database.upsert_many(
+            DB_TABLE_FAVORITES,
+            [
+                {
+                    "user_id": user_id,
+                    "media_type": media_type.value,
+                    "item_id": item_id,
+                    "rating": rating,
                 }
                 for user_id in user_ids
             ],
@@ -392,6 +435,8 @@ async def with_user_favorites[ItemT: MediaItem](
     """
     library_states: dict[tuple[str, int], bool | None] = {}
     source_states: dict[tuple[str, str, str], bool | None] = {}
+    library_ratings: dict[tuple[str, int], float | None] = {}
+    source_ratings: dict[tuple[str, str, str], float | None] = {}
     if user and items:
         instances = sorted(
             {
@@ -417,7 +462,7 @@ async def with_user_favorites[ItemT: MediaItem](
         # one query for the whole list, bound by the states the user holds rather than by the
         # length of the list: each state comes with the source ids of its library item
         rows = await mass.music.database.get_rows_from_query(
-            "SELECT favorites.media_type, favorites.item_id, favorites.favorite, "
+            "SELECT favorites.media_type, favorites.item_id, favorites.favorite, favorites.rating, "
             f"{source_ids}FROM {DB_TABLE_FAVORITES} AS favorites {source_ids_join}"
             "WHERE favorites.user_id = :user_id AND favorites.media_type IN :media_types",
             {
@@ -430,13 +475,22 @@ async def with_user_favorites[ItemT: MediaItem](
         for row in rows:
             state = parse_optional_bool(row["favorite"])
             library_states[(row["media_type"], row["item_id"])] = state
+            # rows from older stubs may lack the column; sqlite3.Row membership
+            # tests values, so check the column names explicitly
+            library_ratings[(row["media_type"], row["item_id"])] = (
+                row["rating"] if "rating" in row.keys() else None  # noqa: SIM118
+            )
             if row["provider_instance"] is not None:
                 source_key = (row["media_type"], row["provider_instance"], row["provider_item_id"])
                 source_states[source_key] = state
+                source_ratings[source_key] = (
+                    row["rating"] if "rating" in row.keys() else None  # noqa: SIM118
+                )
     for item in items:
         media_type = item.media_type.value
         if item.provider == "library":
             item.favorite = library_states.get((media_type, int(item.item_id)))
+            _apply_user_rating(item, library_ratings.get((media_type, int(item.item_id))))
             continue
         item.favorite = next(
             (
@@ -447,7 +501,18 @@ async def with_user_favorites[ItemT: MediaItem](
             ),
             None,
         )
+        for mapping in item.provider_mappings:
+            source_key = (media_type, mapping.provider_instance, mapping.item_id)
+            if source_key in source_ratings:
+                _apply_user_rating(item, source_ratings[source_key])
+                break
     return list(items)
+
+
+def _apply_user_rating(item: MediaItem, rating: float | None) -> None:
+    """Stamp a user's own rating onto an item's metadata (source rating stands without one)."""
+    if rating is not None:
+        item.metadata.rating = float(rating)
 
 
 async def without_disliked_tracks(

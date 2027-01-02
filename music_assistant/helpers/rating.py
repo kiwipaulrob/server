@@ -96,6 +96,18 @@ def stars_from_scale(value: float | None, highest: float) -> float | None:
     return _to_half_stars(value * MAX_STARS / highest)
 
 
+def normalize_rating(value: float | None) -> float | None:
+    """
+    Return a user-supplied rating in half-star steps, or None when unrated.
+
+    Ratings round to the nearest half star and clamp to the 0.5-5 star scale;
+    zero (or less) means the rating is cleared.
+    """
+    if value is None or value <= 0:
+        return None
+    return max(0.5, min(MAX_STARS, math.floor(value * 2 + 0.5) / 2))
+
+
 def _parse_number(value: str | None) -> float:
     """Return the number in a tag value, 0 (not rated) when it holds none."""
     try:

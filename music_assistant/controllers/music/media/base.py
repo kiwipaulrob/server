@@ -383,6 +383,15 @@ class PodcastSyncDetails(LibraryItemSyncDetails):
 _RANDOM_ORDER_PRIME: Final[int] = (1 << 31) - 1
 
 
+def _favorite_date(db_row: Mapping[str, Any]) -> datetime | None:
+    """Return when the calling user liked the item of a summary row, if liked."""
+    if parse_optional_bool(db_row["favorite"]) is not True:
+        return None
+    # .keys() is required here: membership on a sqlite3.Row tests values, not columns
+    stamp = db_row["date_favorited"] if "date_favorited" in db_row.keys() else None  # noqa: SIM118
+    return datetime.fromtimestamp(int(stamp), tz=UTC) if stamp else None
+
+
 class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     """Base model for controller managing a MediaType."""
 
@@ -464,6 +473,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {self.db_table}.*,
             {self._external_ids_query()} AS external_ids,
             {self._favorite_query()} AS favorite,
+            {self._rating_query()} AS user_rating,
             {self._provider_mappings_query()} AS provider_mappings
             FROM {self.db_table} """
         return query, {}
@@ -951,6 +961,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # count of its library twin (if any) rather than a meaningless zero
         if library_item := await self.get_library_item_by_prov_mappings(item.provider_mappings):
             item.skip_count = library_item.skip_count
+        # plays are credited to the library row, so a provider copy shows the
+        # count of its library twin (if any) rather than a meaningless zero
+        if library_item := await self.get_library_item_by_prov_mappings(item.provider_mappings):
+            item.play_count = library_item.play_count
         return item
 
     async def search(
@@ -1599,8 +1613,42 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 ),
             )
 
-    @guard_single_request
+    async def set_rating(
+        self, item_id: str | int, rating: float | None, user_ids: list[str]
+    ) -> None:
+        """
+        Store the star rating of the given users on a library item.
+
+        :param item_id: The library (database) id of the item.
+        :param rating: The rating in stars (0.5-5.0 in half-star steps), already
+            normalized, or None to clear the user's own rating.
+        :param user_ids: The users whose rating is stored.
+        """
+        db_id = int(item_id)  # ensure integer
+        library_item = await self.get_library_item(db_id)
+        # uri is always populated post-init, so it is never None here
+        uri = cast("str", library_item.uri)
+        await self.mass.music.favorites.set_rating(self.media_type, db_id, rating, user_ids)
+        # cached search results carry the rating of the user that filled them
+        await self.mass.cache.delete(
+            None, category=CACHE_CATEGORY_SEARCH_RESULTS, provider=self.mass.music.domain
+        )
+        for user_id in user_ids:
+            self.mass.signal_event(
+                EventType.FAVORITE_UPDATED,
+                uri,
+                FavoriteUpdate(
+                    uri=uri,
+                    media_type=self.media_type,
+                    item_id=str(db_id),
+                    favorite=library_item.favorite,
+                    rating=rating,
+                    user_id=user_id,
+                ),
+            )
+
     @final
+    @guard_single_request
     async def get_provider_item(
         self,
         item_id: str,
@@ -3136,10 +3184,29 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    def _rating_query(self) -> str:
+        """Return a subquery that selects the calling user's own star rating of an item."""
+        return (
+            f"(SELECT {DB_TABLE_FAVORITES}.rating FROM {DB_TABLE_FAVORITES} "
+            f"WHERE {DB_TABLE_FAVORITES}.user_id = :favorite_user_id "
+            f"AND {DB_TABLE_FAVORITES}.media_type = '{self.media_type.value}' "
+            f"AND {DB_TABLE_FAVORITES}.item_id = {self.db_table}.item_id)"
+        )
+
+    @final
     def _favorite_query(self) -> str:
         """Return a subquery that selects the calling user's favorite state of a media item."""
         return (
             f"(SELECT {DB_TABLE_FAVORITES}.favorite FROM {DB_TABLE_FAVORITES} "
+            f"WHERE {DB_TABLE_FAVORITES}.user_id = :favorite_user_id "
+            f"AND {DB_TABLE_FAVORITES}.media_type = '{self.media_type.value}' "
+            f"AND {DB_TABLE_FAVORITES}.item_id = {self.db_table}.item_id)"
+        )
+
+    def _favorite_date_query(self) -> str:
+        """Return a subquery that selects when the calling user liked a media item."""
+        return (
+            f"(SELECT {DB_TABLE_FAVORITES}.timestamp FROM {DB_TABLE_FAVORITES} "
             f"WHERE {DB_TABLE_FAVORITES}.user_id = :favorite_user_id "
             f"AND {DB_TABLE_FAVORITES}.media_type = '{self.media_type.value}' "
             f"AND {DB_TABLE_FAVORITES}.item_id = {self.db_table}.item_id)"
@@ -3233,6 +3300,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {self.db_table}.name,
             {self.db_table}.sort_name,
             {self._favorite_query()} AS favorite,
+            {self._rating_query()} AS user_rating,
+            {self._favorite_date_query()} AS date_favorited,
             {self.db_table}.search_name AS search_name,
             {self.db_table}.search_sort_name AS search_sort_name,
             {self.db_table}.play_count AS play_count,
@@ -3790,6 +3859,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         db_row_dict = dict(db_row)
         db_row_dict["provider"] = "library"
         db_row_dict["favorite"] = parse_optional_bool(db_row_dict["favorite"])
+        # the moment of the like, only when the item is liked
+        fav_stamp = db_row_dict.get("date_favorited")
+        db_row_dict["date_favorited"] = (
+            datetime.fromtimestamp(int(fav_stamp), tz=UTC).isoformat()
+            if fav_stamp and db_row_dict["favorite"] is True
+            else None
+        )
         db_row_dict["item_id"] = str(db_row_dict["item_id"])
         db_row_dict["date_added"] = datetime.fromtimestamp(
             db_row_dict["timestamp_added"], tz=UTC
@@ -3801,6 +3877,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if not (raw_value := db_row_dict[key]):
                 continue
             db_row_dict[key] = json_loads(raw_value)
+
+        # the calling user's own rating replaces the source rating in the
+        # metadata blob; without one of their own the source rating stands
+        if (user_rating := db_row_dict.get("user_rating")) is not None and isinstance(
+            db_row_dict.get("metadata"), dict
+        ):
+            db_row_dict["metadata"]["rating"] = user_rating
 
         # parse "fully_played" as bool if present in the row
         if "fully_played" in db_row_dict:
@@ -4380,15 +4463,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param hidden_sources: Music sources hidden from the viewer.
         """
         provider_mappings = self._parse_summary_provider_mappings(db_row)
+        metadata = self._with_user_rating(
+            self._parse_summary_metadata(db_row, hidden_sources), db_row
+        )
         return self.summary_item_cls(
             item_id=str(db_row["item_id"]),
             provider="library",
             name=db_row["name"],
             sort_name=db_row["sort_name"],
             favorite=parse_optional_bool(db_row["favorite"]),
+            date_favorited=_favorite_date(db_row),
             provider_mappings=provider_mappings,
             available=self._summary_available(provider_mappings),
-            metadata=self._parse_summary_metadata(db_row, hidden_sources),
+            metadata=metadata,
         )
 
     @final
@@ -4411,6 +4498,21 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         return any(
             x.available and x.provider_instance in available_providers for x in provider_mappings
         )
+
+    @final
+    @staticmethod
+    def _with_user_rating(metadata: MediaItemMetadataSummary, db_row: Mapping[str, Any]) -> Any:
+        """
+        Return the metadata carrying the calling user's own rating when they hold one.
+
+        The rating the source holds (in the stored metadata) stays visible when
+        the user has none of their own.
+        """
+        # .keys() is required here: membership on a sqlite3.Row tests values, not columns
+        rating = db_row["user_rating"] if "user_rating" in db_row.keys() else None  # noqa: SIM118
+        if rating is not None:
+            metadata.rating = float(rating)
+        return metadata
 
     @final
     def _parse_summary_metadata(
