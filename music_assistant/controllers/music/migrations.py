@@ -40,6 +40,7 @@ from music_assistant.constants import (
     DB_TABLE_LOUDNESS_MEASUREMENTS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_PLAYLIST_FOLDERS,
     DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
@@ -1525,6 +1526,11 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
             f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(library_item_id);"
         )
 
+    if prev_version <= 81:
+        # nested playlist folders: folder rows a playlist points at, with the flat folder
+        # name kept as a mirror of the folder's path
+        await _add_playlist_folders(database, logger)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -2370,3 +2376,71 @@ async def _add_play_history_duration(database: DatabaseConnection, logger: loggi
         )
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not fill in the length of earlier plays: %s", err)
+
+
+async def _clear_empty_audible_descriptions(
+    database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """Clear the placeholder descriptions of Audible audiobooks, so the next sync can fill them."""
+    try:
+        await database.execute(
+            f"UPDATE {DB_TABLE_AUDIOBOOKS} SET metadata = json_remove(metadata, '$.description') "
+            f"WHERE item_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'audiobook' AND provider_domain = 'audible') "
+            "AND CASE WHEN json_valid(metadata) "
+            "THEN json_extract(metadata, '$.description') END IN ('', 'None')"
+        )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not clear the empty descriptions of Audible audiobooks: %s", err)
+
+
+async def _add_playlist_folders(database: DatabaseConnection, logger: logging.Logger) -> None:
+    """Create the playlist folder table and file the flat folder names existing before it."""
+    await database.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}(
+        [item_id] INTEGER PRIMARY KEY AUTOINCREMENT,
+        [name] TEXT NOT NULL,
+        [parent_id] INTEGER,
+        [timestamp_added] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+        UNIQUE (parent_id, name)
+        );"""
+    )
+    await database.execute(
+        f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+        f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
+    )
+    columns = await _table_columns(database, DB_TABLE_PLAYLISTS)
+    if not columns:
+        return
+    if "folder" not in columns:
+        await database.execute(f"ALTER TABLE {DB_TABLE_PLAYLISTS} ADD COLUMN [folder] TEXT")
+    if "folder_id" not in columns:
+        await database.execute(f"ALTER TABLE {DB_TABLE_PLAYLISTS} ADD COLUMN [folder_id] INTEGER")
+    await database.execute(
+        f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+        f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+    )
+    # file the flat folder names of the old folder column as root folders
+    try:
+        rows = await database.get_rows_from_query(
+            f"SELECT DISTINCT folder FROM {DB_TABLE_PLAYLISTS} "
+            "WHERE folder IS NOT NULL AND folder != '' AND folder_id IS NULL",
+            {},
+            limit=0,
+        )
+        for row in rows:
+            name = str(row["folder"])
+            existing = await database.get_row(DB_TABLE_PLAYLIST_FOLDERS, {"name": name})
+            folder_id = (
+                int(existing["item_id"])
+                if existing is not None
+                else await database.insert(DB_TABLE_PLAYLIST_FOLDERS, {"name": name})
+            )
+            await database.execute(
+                f"UPDATE {DB_TABLE_PLAYLISTS} SET folder_id = :folder_id "
+                "WHERE folder = :name AND folder_id IS NULL",
+                {"folder_id": folder_id, "name": name},
+            )
+    except sqlite3.Error as err:
+        logger.warning("Could not file existing playlist folders: %s", err)
