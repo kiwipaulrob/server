@@ -300,6 +300,7 @@ class TracksController(MediaControllerBase[Track]):
             tracks.*,
             {self._external_ids_query()} AS external_ids,
             {self._favorite_query()} AS favorite,
+            {self._rating_query()} AS user_rating,
             {self._favorite_date_query()} AS date_favorited,
             {self._provider_mappings_query()} AS provider_mappings,
 
