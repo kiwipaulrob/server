@@ -42,12 +42,14 @@ from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.media_items import (
     Album,
     Playlist,
+    PlaylistFolder,
     PlaylistSummary,
     ProviderMapping,
     Track,
 )
 
 from music_assistant.constants import (
+    DB_TABLE_PLAYLIST_FOLDERS,
     DB_TABLE_PLAYLISTS,
     EXTERNAL_ID_PROVIDER,
     HOMEASSISTANT_SYSTEM_USER,
@@ -261,10 +263,56 @@ class PlaylistController(MediaControllerBase[Playlist]):
             self.set_access,
             required_scope=Scope.LIBRARY_WRITE,
         )
+        self.mass.register_api_command(
+            "music/playlists/folders",
+            self.folders,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
+            "music/playlists/folder_names",
+            self.folder_names,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
+            "music/playlists/create_folder",
+            self.create_folder,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
+            "music/playlists/rename_folder",
+            self.rename_folder,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
+            "music/playlists/move_folder",
+            self.move_folder,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
+            "music/playlists/delete_folder",
+            self.delete_folder,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
+            "music/playlists/set_folder",
+            self.set_folder,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
+        )
         # held per library playlist while its items are being moved or removed
         self._order_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # the latest removal of each user, by library playlist id and user id
         self._removals: dict[tuple[str, str | None], _PlaylistRemoval] = {}
+        # folder filter of the library listing being built, see library_items()
+        self._listing_folder: str | None = None
+        self._listing_folder_id: int | None = None
+        self._listing_unfiled: bool = False
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -279,6 +327,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
             playlists.translation_key,
             playlists.translation_params,
             playlists.access,
+            playlists.folder,
+            playlists.folder_id,
             json_extract(playlists.metadata, '$.description') AS description,
             {self._provider_mappings_query()} AS provider_mappings
             FROM playlists"""
@@ -1011,6 +1061,337 @@ class PlaylistController(MediaControllerBase[Playlist]):
             owner=owner, sharing=sharing, shared_users=shared, collaborative=collaborative
         )
         return await self._store_access(playlist.item_id, access)
+
+    async def library_items(  # noqa: PLR0913
+        self,
+        favorite: bool | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        order_by: str | None = None,
+        provider: str | list[str] | None = None,
+        genre: int | list[int] | None = None,
+        played_only: bool = False,
+        *,
+        folder: str | None = None,
+        folder_id: int | None = None,
+        unfiled: bool = False,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        summary: bool = True,
+        collapse_collections: bool = False,
+        reachable_via: list[str] | None = None,
+        random_seed: int | None = None,
+        **kwargs: Any,
+    ) -> list[Playlist]:
+        """
+        Return the library playlists, optionally narrowed to a folder.
+
+        :param folder: Legacy filter on the mirrored folder path; an empty string
+            lists only the playlists filed nowhere.
+        :param folder_id: Only include playlists filed directly in this folder.
+        :param unfiled: Only include playlists filed in no folder.
+        :param kwargs: Passed through to the base listing.
+        """
+        previous = (self._listing_folder, self._listing_folder_id, self._listing_unfiled)
+        self._listing_folder = folder
+        self._listing_folder_id = folder_id
+        self._listing_unfiled = unfiled
+        try:
+            result = await super().library_items(
+                favorite=favorite,
+                search=search,
+                limit=limit,
+                offset=offset,
+                order_by=order_by,
+                provider=provider,
+                genre=genre,
+                played_only=played_only,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                summary=summary,
+                collapse_collections=collapse_collections,
+                reachable_via=reachable_via,
+                random_seed=random_seed,
+                **kwargs,
+            )
+        finally:
+            self._listing_folder, self._listing_folder_id, self._listing_unfiled = previous
+        return cast("list[Playlist]", result)
+
+    async def folders(self) -> list[PlaylistFolder]:
+        """
+        Return every playlist folder, sorted by name.
+
+        Each folder carries the number of playlists filed directly in it, so a
+        client can show a count without listing the playlists themselves.
+        """
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"""
+            SELECT f.item_id, f.name, f.parent_id,
+            (SELECT COUNT(*) FROM {self.db_table} p WHERE p.folder_id = f.item_id)
+            AS playlist_count
+            FROM {DB_TABLE_PLAYLIST_FOLDERS} f
+            ORDER BY f.name COLLATE NOCASE, f.item_id
+            """,
+            {},
+            limit=0,
+        )
+        return [self._folder_from_row(row) for row in rows]
+
+    async def folder_names(self) -> list[str]:
+        """Return the folder paths in use, sorted (the legacy flat name list)."""
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT DISTINCT folder FROM {self.db_table} "
+            "WHERE folder IS NOT NULL AND folder != '' ORDER BY folder",
+            {},
+            limit=0,
+        )
+        return [str(row["folder"]) for row in rows]
+
+    async def create_folder(self, name: str, parent_id: int | None = None) -> PlaylistFolder:
+        """
+        Create a playlist folder, optionally inside another folder.
+
+        :param name: Name of the new folder, unique among its siblings.
+        :param parent_id: Id of the folder to create it in; None for the root.
+        :raises MediaNotFoundError: The parent folder does not exist.
+        :raises InvalidDataError: The name is empty, holds a slash, or a sibling uses it.
+        """
+        if parent_id is not None:
+            await self._get_folder(parent_id)
+        clean_name = await self._check_folder_name(name, parent_id)
+        folder_id = await self.mass.music.database.insert(
+            DB_TABLE_PLAYLIST_FOLDERS, {"name": clean_name, "parent_id": parent_id}
+        )
+        return await self._get_folder(folder_id)
+
+    async def rename_folder(self, folder_id: int, name: str) -> PlaylistFolder:
+        """
+        Rename a playlist folder.
+
+        :param folder_id: Id of the folder to rename.
+        :param name: New name, unique among its siblings.
+        :raises MediaNotFoundError: The folder does not exist.
+        :raises InvalidDataError: The name is empty, holds a slash, or a sibling uses it.
+        """
+        folder = await self._get_folder(folder_id)
+        clean_name = await self._check_folder_name(name, folder.parent_id, exclude_id=folder_id)
+        await self.mass.music.database.update(
+            DB_TABLE_PLAYLIST_FOLDERS, {"item_id": folder_id}, {"name": clean_name}
+        )
+        await self._refresh_folder_mirrors()
+        return await self._get_folder(folder_id)
+
+    async def move_folder(self, folder_id: int, parent_id: int | None = None) -> PlaylistFolder:
+        """
+        Move a playlist folder under another folder, or to the root.
+
+        :param folder_id: Id of the folder to move.
+        :param parent_id: Id of the folder it moves into; None for the root.
+        :raises MediaNotFoundError: The folder or the new parent does not exist.
+        :raises InvalidDataError: The move would put the folder inside itself, or a
+            folder of the new parent already uses its name.
+        """
+        folder = await self._get_folder(folder_id)
+        if parent_id == folder_id or (
+            parent_id is not None and parent_id in await self._folder_descendant_ids(folder_id)
+        ):
+            raise InvalidDataError(
+                "A folder can not be moved into itself",
+                translation_key="playlist_folder_cycle",
+            )
+        if parent_id is not None:
+            await self._get_folder(parent_id)
+        await self._check_folder_name(folder.name, parent_id, exclude_id=folder_id)
+        await self.mass.music.database.update(
+            DB_TABLE_PLAYLIST_FOLDERS, {"item_id": folder_id}, {"parent_id": parent_id}
+        )
+        await self._refresh_folder_mirrors()
+        return await self._get_folder(folder_id)
+
+    async def delete_folder(self, folder_id: int) -> None:
+        """
+        Delete an empty playlist folder.
+
+        A folder that still holds playlists or subfolders is refused, so nothing is
+        unfiled or lost by a delete.
+
+        :param folder_id: Id of the folder to delete.
+        :raises MediaNotFoundError: The folder does not exist.
+        :raises InvalidDataError: The folder still holds playlists or subfolders.
+        """
+        folder = await self._get_folder(folder_id)
+        if folder.playlist_count:
+            raise InvalidDataError(
+                f"{folder.name} still holds {folder.playlist_count} playlists",
+                translation_key="playlist_folder_not_empty",
+            )
+        children = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_PLAYLIST_FOLDERS} WHERE parent_id = :folder_id",
+            {"folder_id": folder_id},
+            limit=1,
+        )
+        if children:
+            raise InvalidDataError(
+                f"{folder.name} still holds folders",
+                translation_key="playlist_folder_has_children",
+            )
+        await self.mass.music.database.delete(DB_TABLE_PLAYLIST_FOLDERS, {"item_id": folder_id})
+
+    async def set_folder(self, item_id: str | int, folder_id: int | None = None) -> Playlist:
+        """
+        File a Music Assistant playlist under a folder, or unfile it.
+
+        Folder membership is library state of Music Assistant's own playlists
+        only, like the access record: a playlist of a music service follows the
+        filing of that service. The legacy folder path field is kept in step with
+        the folder, for clients that still read a folder name.
+
+        :param item_id: Library id of the playlist.
+        :param folder_id: Id of the folder to file the playlist under; None to unfile.
+        :raises MediaNotFoundError: The playlist or the folder does not exist.
+        :raises InsufficientPermissions: The caller may not manage the playlist.
+        :raises InvalidDataError: The playlist is not a Music Assistant playlist.
+        """
+        playlist = await self.get_library_item(item_id)
+        self._check_may_manage(playlist)
+        if not self._is_music_assistant_playlist(playlist):
+            raise InvalidDataError(
+                f"{playlist.name} follows the filing of its music source",
+                translation_key="playlist_follows_source",
+            )
+        path = None
+        if folder_id is not None:
+            await self._get_folder(folder_id)
+            path = await self._folder_path(folder_id)
+        return await self._store_folder(playlist.item_id, folder_id, path)
+
+    async def _get_folder(self, folder_id: int) -> PlaylistFolder:
+        """Return the playlist folder with the given id."""
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"""
+            SELECT f.item_id, f.name, f.parent_id,
+            (SELECT COUNT(*) FROM {self.db_table} p WHERE p.folder_id = f.item_id)
+            AS playlist_count
+            FROM {DB_TABLE_PLAYLIST_FOLDERS} f WHERE f.item_id = :folder_id
+            """,
+            {"folder_id": folder_id},
+            limit=1,
+        )
+        if not rows:
+            raise MediaNotFoundError(f"Playlist folder not found: {folder_id}")
+        return self._folder_from_row(rows[0])
+
+    @staticmethod
+    def _folder_from_row(row: Mapping[str, Any]) -> PlaylistFolder:
+        """Parse a raw folder db row into a PlaylistFolder."""
+        return PlaylistFolder(
+            item_id=int(row["item_id"]),
+            name=str(row["name"]),
+            parent_id=int(row["parent_id"]) if row["parent_id"] is not None else None,
+            playlist_count=int(row["playlist_count"] or 0),
+        )
+
+    async def _check_folder_name(
+        self, name: str, parent_id: int | None, exclude_id: int | None = None
+    ) -> str:
+        """Validate a folder name among its siblings and return it trimmed."""
+        clean = name.strip()
+        if not clean:
+            raise InvalidDataError(
+                "A playlist folder needs a name",
+                translation_key="playlist_folder_name_required",
+            )
+        if "/" in clean:
+            # the legacy folder field mirrors the path, so a slash would read as nesting
+            raise InvalidDataError(
+                "A playlist folder name can not contain a slash",
+                translation_key="playlist_folder_name_invalid",
+            )
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_PLAYLIST_FOLDERS} "
+            "WHERE COALESCE(parent_id, 0) = COALESCE(:parent_id, 0) "
+            "AND name = :name COLLATE NOCASE AND COALESCE(item_id, 0) != COALESCE(:exclude_id, -1)",
+            {"parent_id": parent_id, "name": clean, "exclude_id": exclude_id},
+            limit=1,
+        )
+        if rows:
+            raise InvalidDataError(
+                f"A folder named {clean} already exists here",
+                translation_key="playlist_folder_name_taken",
+            )
+        return clean
+
+    async def _folder_descendant_ids(self, folder_id: int) -> set[int]:
+        """Return the ids of every folder below the given one."""
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"""
+            WITH RECURSIVE below(id) AS (
+                SELECT item_id FROM {DB_TABLE_PLAYLIST_FOLDERS} WHERE parent_id = :folder_id
+                UNION ALL
+                SELECT f.item_id FROM {DB_TABLE_PLAYLIST_FOLDERS} f
+                JOIN below ON f.parent_id = below.id
+            )
+            SELECT id FROM below
+            """,
+            {"folder_id": folder_id},
+            limit=0,
+        )
+        return {int(row["id"]) for row in rows}
+
+    async def _folder_paths(self) -> dict[int, str]:
+        """Return the path of every playlist folder by its id, e.g. "Nuggets/Draft"."""
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id, name, parent_id FROM {DB_TABLE_PLAYLIST_FOLDERS}", {}, limit=0
+        )
+        names = {int(row["item_id"]): str(row["name"]) for row in rows}
+        parents = {
+            int(row["item_id"]): (int(row["parent_id"]) if row["parent_id"] is not None else None)
+            for row in rows
+        }
+        paths: dict[int, str] = {}
+        for folder_id in names:
+            parts: list[str] = []
+            current: int | None = folder_id
+            seen: set[int] = set()
+            while current is not None and current in names and current not in seen:
+                seen.add(current)
+                parts.append(names[current])
+                current = parents[current]
+            paths[folder_id] = "/".join(reversed(parts))
+        return paths
+
+    async def _folder_path(self, folder_id: int) -> str:
+        """Return the full path of the given playlist folder."""
+        return (await self._folder_paths())[folder_id]
+
+    async def _refresh_folder_mirrors(self) -> None:
+        """Rewrite the legacy folder path of every filed playlist after a folder rename or move."""
+        paths = await self._folder_paths()
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id, folder_id, folder FROM {self.db_table} WHERE folder_id IS NOT NULL",
+            {},
+            limit=0,
+        )
+        for row in rows:
+            path = paths.get(int(row["folder_id"]))
+            if path is not None and row["folder"] != path:
+                await self.mass.music.database.update(
+                    self.db_table, {"item_id": int(row["item_id"])}, {"folder": path}
+                )
+
+    async def _store_folder(
+        self, item_id: str | int, folder_id: int | None, path: str | None
+    ) -> Playlist:
+        """Store the folder of a library playlist, its path mirror, and announce the change."""
+        db_id = int(item_id)
+        await self.mass.music.database.update(
+            self.db_table, {"item_id": db_id}, {"folder_id": folder_id, "folder": path}
+        )
+        playlist = await self.get_library_item(db_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
+        return playlist
 
     async def release_user_playlists(self, user_id: str) -> None:
         """
@@ -1812,6 +2193,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 "access": serialize_to_json(item.access)
                 if item.access and self._is_music_assistant_playlist(item)
                 else None,
+                # a playlist of a music service follows the filing of that service
+                "folder": item.folder if self._is_music_assistant_playlist(item) else None,
+                "folder_id": item.folder_id if self._is_music_assistant_playlist(item) else None,
             },
         )
         # update/set external id lookup table
@@ -1866,6 +2250,14 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 "timestamp_added": int(update.date_added.timestamp())
                 if update.date_added
                 else UNSET,
+                # a provider re-stamp never files or unfiles a playlist: only an
+                # explicit overwrite (or set_folder) changes the stored folder
+                "folder": update.folder
+                if overwrite and self._is_music_assistant_playlist(update)
+                else (cur_item.folder if self._is_music_assistant_playlist(update) else None),
+                "folder_id": update.folder_id
+                if overwrite and self._is_music_assistant_playlist(update)
+                else (cur_item.folder_id if self._is_music_assistant_playlist(update) else None),
             },
         )
         # update/set external id lookup table
@@ -2792,7 +3184,25 @@ class PlaylistController(MediaControllerBase[Playlist]):
             item.translation_params = json_loads(translation_params)
         if raw_access := db_row["access"]:
             item.access = PlaylistAccess.from_dict(json_loads(raw_access))
+        item.folder = db_row["folder"]
+        item.folder_id = db_row["folder_id"]
         return item
+
+    def listing_filter(self, query_params: dict[str, Any]) -> list[str]:
+        """Return the visibility clauses plus the folder filter of the listing."""
+        clauses = super().listing_filter(query_params)
+        if self._listing_folder_id is not None:
+            query_params["listing_folder_id"] = self._listing_folder_id
+            clauses.append(f"{self.db_table}.folder_id = :listing_folder_id")
+        if self._listing_unfiled:
+            clauses.append(f"{self.db_table}.folder_id IS NULL")
+        if self._listing_folder is not None:
+            if self._listing_folder:
+                query_params["listing_folder"] = self._listing_folder
+                clauses.append(f"{self.db_table}.folder = :listing_folder")
+            else:
+                clauses.append(f"({self.db_table}.folder IS NULL OR {self.db_table}.folder = '')")
+        return clauses
 
     def _listing_filter_clause(self, query_params: dict[str, Any]) -> str | None:
         """Return the condition that hides the playlists the calling user may not see."""
