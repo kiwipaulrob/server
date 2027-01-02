@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import batched
@@ -196,6 +197,15 @@ class _PlaylistMigrationTrackResult:
     error: str | None = None
 
 
+# Folder filter of the listing the current task is building. It lives in a context
+# variable rather than on the controller so a concurrent listing, search or count
+# query of another task never picks up this task's folder filter:
+# (legacy folder path, folder id, unfiled-only).
+_LISTING_FOLDER: Final[ContextVar[tuple[str | None, int | None, bool]]] = ContextVar(
+    "playlist_listing_folder", default=(None, None, False)
+)
+
+
 class PlaylistController(MediaControllerBase[Playlist]):
     """Controller managing MediaItems of type Playlist."""
 
@@ -309,10 +319,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
         self._order_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # the latest removal of each user, by library playlist id and user id
         self._removals: dict[tuple[str, str | None], _PlaylistRemoval] = {}
-        # folder filter of the library listing being built, see library_items()
-        self._listing_folder: str | None = None
-        self._listing_folder_id: int | None = None
-        self._listing_unfiled: bool = False
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -1093,10 +1099,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param unfiled: Only include playlists filed in no folder.
         :param kwargs: Passed through to the base listing.
         """
-        previous = (self._listing_folder, self._listing_folder_id, self._listing_unfiled)
-        self._listing_folder = folder
-        self._listing_folder_id = folder_id
-        self._listing_unfiled = unfiled
+        token = _LISTING_FOLDER.set((folder, folder_id, unfiled))
         try:
             result = await super().library_items(
                 favorite=favorite,
@@ -1116,7 +1119,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 **kwargs,
             )
         finally:
-            self._listing_folder, self._listing_folder_id, self._listing_unfiled = previous
+            _LISTING_FOLDER.reset(token)
         return cast("list[Playlist]", result)
 
     async def folders(self) -> list[PlaylistFolder]:
@@ -3184,21 +3187,28 @@ class PlaylistController(MediaControllerBase[Playlist]):
             item.translation_params = json_loads(translation_params)
         if raw_access := db_row["access"]:
             item.access = PlaylistAccess.from_dict(json_loads(raw_access))
-        item.folder = db_row["folder"]
-        item.folder_id = db_row["folder_id"]
+        # a summary read back from cached JSON before these fields existed carries no folder
+        # keys, and a sqlite3.Row raises IndexError for one that is missing
+        try:
+            item.folder = db_row["folder"]
+            item.folder_id = db_row["folder_id"]
+        except IndexError, KeyError:
+            item.folder = None
+            item.folder_id = None
         return item
 
     def listing_filter(self, query_params: dict[str, Any]) -> list[str]:
         """Return the visibility clauses plus the folder filter of the listing."""
         clauses = super().listing_filter(query_params)
-        if self._listing_folder_id is not None:
-            query_params["listing_folder_id"] = self._listing_folder_id
+        folder, folder_id, unfiled = _LISTING_FOLDER.get()
+        if folder_id is not None:
+            query_params["listing_folder_id"] = folder_id
             clauses.append(f"{self.db_table}.folder_id = :listing_folder_id")
-        if self._listing_unfiled:
+        if unfiled:
             clauses.append(f"{self.db_table}.folder_id IS NULL")
-        if self._listing_folder is not None:
-            if self._listing_folder:
-                query_params["listing_folder"] = self._listing_folder
+        if folder is not None:
+            if folder:
+                query_params["listing_folder"] = folder
                 clauses.append(f"{self.db_table}.folder = :listing_folder")
             else:
                 clauses.append(f"({self.db_table}.folder IS NULL OR {self.db_table}.folder = '')")

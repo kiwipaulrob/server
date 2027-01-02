@@ -492,10 +492,6 @@ class MusicDatabaseSetupMixin:
             f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
         )
         await self.database.execute(
-            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
-            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
-        )
-        await self.database.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {DB_TABLE_RADIOS}(
             [item_id] INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -736,6 +732,28 @@ class MusicDatabaseSetupMixin:
             await self.database.execute(
                 f"CREATE INDEX IF NOT EXISTS {db_table}_last_played_idx on {db_table}(last_played);"
             )
+
+        # indexes on the playlist folders; created here, after any migration ran, so an
+        # existing library that gains the folder_id column in a migration still starts
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
+        )
+
+        # indexes on the playlist folders; created here, after any migration ran, so an
+        # existing library that gains the folder_id column in a migration still starts
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
+        )
 
         # indexes on provider_mappings table
         await self.database.execute(

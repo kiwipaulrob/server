@@ -189,3 +189,17 @@ async def test_listing_filters_by_folder_and_unfiled(playlist_ctrl: PlaylistCont
 
     by_path = await playlist_ctrl.library_items(folder="Filter Folder", limit=1000)
     assert filed.item_id in {item.item_id for item in by_path}
+
+
+async def test_folder_columns_are_indexed(playlist_ctrl: PlaylistController) -> None:
+    """The playlist folder index and folder table index exist after setup and migrations."""
+    rows = await playlist_ctrl.mass.music.database.get_rows_from_query(
+        "SELECT name FROM sqlite_master WHERE type = 'index' "
+        "AND name IN ('playlists_folder_idx', 'playlist_folders_parent_idx')",
+        {},
+        limit=0,
+    )
+    assert {row["name"] for row in rows} == {
+        "playlists_folder_idx",
+        "playlist_folders_parent_idx",
+    }
