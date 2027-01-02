@@ -1959,7 +1959,7 @@ async def test_lossless_spotify_migration_survives_an_unreadable_config(
 
 async def test_rating_column_migration(music_mass: MusicAssistant) -> None:
     """Schema 78 adds the per-user rating column to the favorites table."""
-    assert DB_SCHEMA_VERSION == 78
+    assert DB_SCHEMA_VERSION >= 79
     database = music_mass.music.database
     columns = {
         x["name"]
