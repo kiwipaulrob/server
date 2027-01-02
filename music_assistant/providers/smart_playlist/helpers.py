@@ -161,6 +161,10 @@ class SmartPlaylistRules:
     # only tracks the sampling user liked within the given period
     favorited_within_value: int | None = None
     favorited_within_unit: str | None = None  # "hours", "days", "weeks", "months"
+    # nested rule groups: each group is {"logic": "AND"|"OR", "rule_idx": [int, ...]}
+    # where rule_idx references the flat rule list indices. Groups are combined
+    # using the top-level logic after each group's own logic is applied within.
+    groups: list[dict] = field(default_factory=list)
 
     def all_seed_uris(self) -> list[str]:
         """Return every seed URI across the four seed lists, deduplicated, original order."""
@@ -223,6 +227,7 @@ class SmartPlaylistRules:
             "min_energy": self.min_energy,
             "favorited_within_value": self.favorited_within_value,
             "favorited_within_unit": self.favorited_within_unit,
+            "groups": self.groups,
         }
 
     @classmethod
@@ -297,6 +302,7 @@ class SmartPlaylistRules:
                 data.get("last_played_before_value"), "last_played_before_value"
             ),
             last_played_before_unit=data.get("last_played_before_unit"),
+            groups=data.get("groups", []),
         )
 
     def human_readable(self) -> str:  # noqa: PLR0915
