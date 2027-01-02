@@ -74,6 +74,7 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACK_ARTISTS,
+    DB_TABLE_TRACKS,
     EXTERNAL_ID_PROVIDER,
     MASS_LOGGER_NAME,
 )
@@ -956,6 +957,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             item_id,
             provider_instance_id_or_domain,
         )
+        # skips are credited to the library row, so a provider copy shows the
+        # count of its library twin (if any) rather than a meaningless zero
+        if library_item := await self.get_library_item_by_prov_mappings(item.provider_mappings):
+            item.skip_count = library_item.skip_count
         # plays are credited to the library row, so a provider copy shows the
         # count of its library twin (if any) rather than a meaningless zero
         if library_item := await self.get_library_item_by_prov_mappings(item.provider_mappings):
@@ -3300,6 +3305,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {self.db_table}.search_name AS search_name,
             {self.db_table}.search_sort_name AS search_sort_name,
             {self.db_table}.play_count AS play_count,
+            {"tracks.skip_count" if self.db_table == "tracks" else "0"} AS skip_count,
             {self.db_table}.last_played AS last_played,
             {self.db_table}.timestamp_added AS timestamp_added,
             {self.db_table}.timestamp_modified AS timestamp_modified,
@@ -4816,13 +4822,22 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             finally:
                 source_item.provider_mappings = source_mappings
 
+            skip_sql = (
+                """,
+                skip_count = CASE item_id
+                    WHEN :target_id THEN :merged_skip_count
+                    WHEN :source_id THEN 0
+                END"""
+                if self.db_table == DB_TABLE_TRACKS
+                else ""
+            )
             await self.mass.music.database.execute_write(
                 f"""
                 UPDATE {self.db_table}
                 SET play_count = CASE item_id
                     WHEN :target_id THEN :merged_play_count
                     WHEN :source_id THEN 0
-                END
+                END{skip_sql}
                 WHERE item_id IN (:target_id, :source_id)
                 """,
                 {
@@ -4830,6 +4845,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     "source_id": source_id,
                     "merged_play_count": int(target_row["play_count"] or 0)
                     + int(source_row["play_count"] or 0),
+                    **(
+                        {
+                            "merged_skip_count": int(target_row["skip_count"] or 0)
+                            + int(source_row["skip_count"] or 0)
+                        }
+                        if self.db_table == DB_TABLE_TRACKS
+                        else {}
+                    ),
                 },
             )
             await self.mass.music.database.update(

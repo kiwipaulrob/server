@@ -1487,6 +1487,12 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         await _clear_empty_audible_descriptions(database, logger)
 
     if prev_version <= 79:
+        # tracks gain a skip counter (times started then abandoned before halfway)
+        existing = await _table_columns(database, DB_TABLE_TRACKS)
+        if existing and "skip_count" not in existing:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_TRACKS} ADD COLUMN [skip_count] INTEGER DEFAULT 0"
+            )
         # per-user star ratings live beside the like/dislike on the favorites row
         existing = await _table_columns(database, DB_TABLE_FAVORITES)
         if existing and "rating" not in existing:
