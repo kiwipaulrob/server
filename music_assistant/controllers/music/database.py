@@ -467,10 +467,6 @@ class MusicDatabaseSetupMixin:
             f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
         )
         await self.database.execute(
-            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
-            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
-        )
-        await self.database.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {DB_TABLE_RADIOS}(
             [item_id] INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -711,6 +707,11 @@ class MusicDatabaseSetupMixin:
             await self.database.execute(
                 f"CREATE INDEX IF NOT EXISTS {db_table}_last_played_idx on {db_table}(last_played);"
             )
+
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
 
         # track membership of playlists, so a track's playlists are answered from the
         # library instead of fetching every provider playlist live (see track_playlists)
