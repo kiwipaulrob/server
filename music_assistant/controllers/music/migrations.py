@@ -41,6 +41,7 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PLAYLIST_FOLDERS,
+    DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -1487,6 +1488,27 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         await _clear_empty_audible_descriptions(database, logger)
 
     if prev_version <= 79:
+        # track membership of playlists, so a track's playlists are answered from the
+        # library instead of fetching every provider playlist live (see track_playlists)
+        await database.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(
+            [playlist_id] INTEGER NOT NULL,
+            [provider_instance] TEXT NOT NULL,
+            [provider_item_id] TEXT NOT NULL,
+            [library_item_id] INTEGER,
+            [timestamp_indexed] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            PRIMARY KEY (playlist_id, provider_instance, provider_item_id)
+            );"""
+        )
+        await database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_provider_item_idx "
+            f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(provider_instance,provider_item_id);"
+        )
+        await database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_library_item_idx "
+            f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(library_item_id);"
+        )
         # tracks gain a skip counter (times started then abandoned before halfway)
         existing = await _table_columns(database, DB_TABLE_TRACKS)
         if existing and "skip_count" not in existing:
