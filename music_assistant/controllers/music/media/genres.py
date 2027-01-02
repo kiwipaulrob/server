@@ -271,6 +271,7 @@ class GenreController(MediaControllerBase[Genre]):
             {self._external_ids_query()} AS external_ids,
             {self._favorite_query()} AS favorite,
             {self._rating_query()} AS user_rating,
+            {self._favorite_date_query()} AS date_favorited,
             (SELECT JSON_GROUP_ARRAY(
                 json_object(
                     'item_id', provider_mappings.provider_item_id,

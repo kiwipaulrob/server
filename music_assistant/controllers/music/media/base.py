@@ -382,6 +382,15 @@ class PodcastSyncDetails(LibraryItemSyncDetails):
 _RANDOM_ORDER_PRIME: Final[int] = (1 << 31) - 1
 
 
+def _favorite_date(db_row: Mapping[str, Any]) -> datetime | None:
+    """Return when the calling user liked the item of a summary row, if liked."""
+    if parse_optional_bool(db_row["favorite"]) is not True:
+        return None
+    # .keys() is required here: membership on a sqlite3.Row tests values, not columns
+    stamp = db_row["date_favorited"] if "date_favorited" in db_row.keys() else None  # noqa: SIM118
+    return datetime.fromtimestamp(int(stamp), tz=UTC) if stamp else None
+
+
 class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     """Base model for controller managing a MediaType."""
 
@@ -943,10 +952,15 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             # a library item is either served above, or on no source the user may see
             raise MediaNotFoundError(f"{self.media_type.value} {item_id} not found in library")
         # grab full details from the provider
-        return await self.get_provider_item(
+        item = await self.get_provider_item(
             item_id,
             provider_instance_id_or_domain,
         )
+        # plays are credited to the library row, so a provider copy shows the
+        # count of its library twin (if any) rather than a meaningless zero
+        if library_item := await self.get_library_item_by_prov_mappings(item.provider_mappings):
+            item.play_count = library_item.play_count
+        return item
 
     async def search(
         self,
@@ -3184,6 +3198,15 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             f"AND {DB_TABLE_FAVORITES}.item_id = {self.db_table}.item_id)"
         )
 
+    def _favorite_date_query(self) -> str:
+        """Return a subquery that selects when the calling user liked a media item."""
+        return (
+            f"(SELECT {DB_TABLE_FAVORITES}.timestamp FROM {DB_TABLE_FAVORITES} "
+            f"WHERE {DB_TABLE_FAVORITES}.user_id = :favorite_user_id "
+            f"AND {DB_TABLE_FAVORITES}.media_type = '{self.media_type.value}' "
+            f"AND {DB_TABLE_FAVORITES}.item_id = {self.db_table}.item_id)"
+        )
+
     @final
     def _favorite_filter_clause(self, query_params: dict[str, Any], favorite: bool) -> str:
         """
@@ -3273,6 +3296,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {self.db_table}.sort_name,
             {self._favorite_query()} AS favorite,
             {self._rating_query()} AS user_rating,
+            {self._favorite_date_query()} AS date_favorited,
             {self.db_table}.search_name AS search_name,
             {self.db_table}.search_sort_name AS search_sort_name,
             {self.db_table}.play_count AS play_count,
@@ -3829,6 +3853,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         db_row_dict = dict(db_row)
         db_row_dict["provider"] = "library"
         db_row_dict["favorite"] = parse_optional_bool(db_row_dict["favorite"])
+        # the moment of the like, only when the item is liked
+        fav_stamp = db_row_dict.get("date_favorited")
+        db_row_dict["date_favorited"] = (
+            datetime.fromtimestamp(int(fav_stamp), tz=UTC).isoformat()
+            if fav_stamp and db_row_dict["favorite"] is True
+            else None
+        )
         db_row_dict["item_id"] = str(db_row_dict["item_id"])
         db_row_dict["date_added"] = datetime.fromtimestamp(
             db_row_dict["timestamp_added"], tz=UTC
@@ -4435,6 +4466,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             name=db_row["name"],
             sort_name=db_row["sort_name"],
             favorite=parse_optional_bool(db_row["favorite"]),
+            date_favorited=_favorite_date(db_row),
             provider_mappings=provider_mappings,
             available=self._summary_available(provider_mappings),
             metadata=metadata,

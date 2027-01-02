@@ -37,6 +37,7 @@ from music_assistant.constants import (
     DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_PLAYLIST_FOLDERS,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -472,8 +473,24 @@ class MusicDatabaseSetupMixin:
             [search_sort_name] TEXT NOT NULL,
             [supported_mediatypes] json NOT NULL DEFAULT '[\"track\"]',
             [is_dynamic] BOOLEAN NOT NULL DEFAULT 0,
-            [access] json
+            [access] json,
+            [folder] TEXT,
+            [folder_id] INTEGER
             );"""
+        )
+        await self.database.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}(
+            [item_id] INTEGER PRIMARY KEY AUTOINCREMENT,
+            [name] TEXT NOT NULL,
+            [parent_id] INTEGER,
+            [timestamp_added] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            UNIQUE (parent_id, name)
+            );"""
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
         )
         await self.database.execute(
             f"""
@@ -716,6 +733,28 @@ class MusicDatabaseSetupMixin:
             await self.database.execute(
                 f"CREATE INDEX IF NOT EXISTS {db_table}_last_played_idx on {db_table}(last_played);"
             )
+
+        # indexes on the playlist folders; created here, after any migration ran, so an
+        # existing library that gains the folder_id column in a migration still starts
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
+        )
+
+        # indexes on the playlist folders; created here, after any migration ran, so an
+        # existing library that gains the folder_id column in a migration still starts
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLISTS}_folder_idx "
+            f"ON {DB_TABLE_PLAYLISTS} (folder_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_FOLDERS}_parent_idx "
+            f"ON {DB_TABLE_PLAYLIST_FOLDERS} (parent_id);"
+        )
 
         # indexes on provider_mappings table
         await self.database.execute(
