@@ -59,6 +59,8 @@ REQUEST_PRIORITY: ContextVar[RequestPriority] = ContextVar(
 
 # set by without_rate_limit_waits
 _SKIP_RATE_LIMIT_WAITS: ContextVar[bool] = ContextVar("SKIP_RATE_LIMIT_WAITS", default=False)
+# set by fail_fast_on_rate_limit
+_FAIL_FAST_ON_RATE_LIMIT: ContextVar[bool] = ContextVar("FAIL_FAST_ON_RATE_LIMIT", default=False)
 
 # share of the rate limit low priority requests may use,
 # the rest is headroom for user actions and playback
@@ -140,6 +142,23 @@ def without_rate_limit_waits() -> Generator[None]:
         yield
     finally:
         _SKIP_RATE_LIMIT_WAITS.reset(token)
+
+
+@contextmanager
+def fail_fast_on_rate_limit() -> Generator[None]:
+    """
+    Fail the calls of the block on a rate limit instead of waiting it out, also when low priority.
+
+    For work that fans out in parallel, such as a provider search: one rate limit closes
+    the shared gate for the wait the server asked for (or the initial backoff), and the
+    other calls fail right away instead of each retrying the rate limit on their own.
+    Temporary errors that are no rate limit are still retried as usual.
+    """
+    token = _FAIL_FAST_ON_RATE_LIMIT.set(True)
+    try:
+        yield
+    finally:
+        _FAIL_FAST_ON_RATE_LIMIT.reset(token)
 
 
 def parse_retry_after(value: str | None) -> int:
@@ -417,8 +436,11 @@ class ThrottlerManager:
         """
         longest_wait = (
             MAX_WAIT_TIME
-            if priority is RequestPriority.LOW
-            or (self._foreground_waits_out_cooldown and not _SKIP_RATE_LIMIT_WAITS.get())
+            if not _FAIL_FAST_ON_RATE_LIMIT.get()
+            and (
+                priority is RequestPriority.LOW
+                or (self._foreground_waits_out_cooldown and not _SKIP_RATE_LIMIT_WAITS.get())
+            )
             else 0
         )
         if (remaining := self.cooldown_remaining) > longest_wait:
@@ -538,7 +560,9 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
 
 def _skips_rate_limit_waits() -> bool:
     """Return whether a call of the current context fails on a rate limit instead of waiting."""
-    return _SKIP_RATE_LIMIT_WAITS.get() and current_priority() is not RequestPriority.LOW
+    return _FAIL_FAST_ON_RATE_LIMIT.get() or (
+        _SKIP_RATE_LIMIT_WAITS.get() and current_priority() is not RequestPriority.LOW
+    )
 
 
 def _give_up_unretried(

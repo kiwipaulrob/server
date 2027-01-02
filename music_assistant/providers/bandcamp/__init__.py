@@ -65,7 +65,11 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
-from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    fail_fast_on_rate_limit,
+    throttle_with_retries,
+)
 from music_assistant.mass import MusicAssistant
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.music_provider import (
@@ -240,19 +244,30 @@ class BandcampProvider(MusicProvider):
         """Return True if the provider is a streaming provider."""
         return True
 
-    @throttle_with_retries
-    @_retry_transport_errors
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 50
     ) -> SearchResults:
         """
         Search Bandcamp for matching media.
 
+        A rate limit fails the search at once instead of retrying it: searches fan out in
+        parallel, and each retry only multiplies the requests of the burst. The shared
+        cooldown armed with Bandcamp's Retry-After holds the other callers back meanwhile.
+
         :param search_query: Text to search for.
         :param media_types: Media types to include in the results.
         :param limit: Maximum number of results to return.
         :returns: Matching Bandcamp media.
         """
+        with fail_fast_on_rate_limit():
+            return await self._search(search_query, media_types, limit)
+
+    @throttle_with_retries
+    @_retry_transport_errors
+    async def _search(
+        self, search_query: str, media_types: list[MediaType], limit: int = 50
+    ) -> SearchResults:
+        """Run the Bandcamp search request through the shared throttler and retries."""
         results = SearchResults()
         if not media_types:
             return results
